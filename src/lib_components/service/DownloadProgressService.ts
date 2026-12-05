@@ -8,6 +8,8 @@ import DownloadProgressRegistry, { IDownloadProgressRegistry } from './DownloadP
 import { Nullable } from '../types/core';
 import {
   DownloadProgressActions,
+  DownloadProgressCancelMessage,
+  DownloadProgressCancellation,
   DownloadProgressClientMessageType,
   DownloadProgressCloseCode,
   DownloadProgressConnectMessage,
@@ -29,6 +31,7 @@ import {
   generateDownloadId,
   getPhaseForStatus,
   isActivePhase,
+  isCancelable,
   isDismissible,
   isTerminalPhase,
 } from '../util/downloadProgressUtil';
@@ -53,6 +56,8 @@ export const DOWNLOAD_PROGRESS_TIMING = {
   GIVE_UP_AFTER_MS: 30 * 60_000,
   // Time to wait for a failure status after the download frame loads an error response
   FRAME_FAILURE_GRACE_MS: 4_000,
+  // Time to wait for the server to confirm a requested cancel
+  CANCEL_TIMEOUT_MS: 30_000,
   RECONNECT_BACKOFF_MS: [1_000, 2_000, 4_000, 8_000, 16_000, 30_000],
   RECONNECT_JITTER: 0.2,
 };
@@ -111,6 +116,7 @@ export interface IDownloadProgressService {
   expand: DownloadProgressActions['expand'];
   minimize: DownloadProgressActions['minimize'];
   dismiss: DownloadProgressActions['dismiss'];
+  cancel: DownloadProgressActions['cancel'];
   // Attaches the window event listeners, may be called again after disposing
   attach: () => void;
   // Stops tracking and releases resources, the download itself is unaffected
@@ -122,6 +128,7 @@ export const createInitialDownloadProgressState = (): DownloadProgressState => (
   phase: DownloadProgressPhase.IDLE,
   tracking: DownloadProgressTracking.CLOSED,
   expanded: false,
+  cancellation: DownloadProgressCancellation.NONE,
   summary: null,
   runId: null,
   sequence: -1,
@@ -183,6 +190,18 @@ export const buildConnectMessage = (
   const message: DownloadProgressConnectMessage = {
     type: DownloadProgressClientMessageType.CONNECT,
     headers: { ...sessionHeaders },
+  };
+  return JSON.stringify(message);
+};
+
+/**
+ * Builds the message requesting the download API cancel the download, sent on a progress
+ * websocket connection once it is authenticated
+ * @return The serialized message
+ */
+export const buildCancelMessage = (): string => {
+  const message: DownloadProgressCancelMessage = {
+    type: DownloadProgressClientMessageType.CANCEL,
   };
   return JSON.stringify(message);
 };
@@ -303,7 +322,8 @@ export const parseFailedFileDetails = (
     ));
 };
 
-type TimerKey = 'submit' | 'open' | 'ready' | 'watchdog' | 'reconnect' | 'stall' | 'frame';
+type TimerKey = 'submit' | 'open' | 'ready' | 'watchdog' | 'reconnect' | 'stall' | 'frame'
+  | 'cancel';
 
 /**
  * A download being tracked
@@ -318,6 +338,8 @@ interface TrackedDownload {
   ticketSubscription: Nullable<Subscription>;
   // Incremented to invalidate the handlers of the previous connection
   connectionGeneration: number;
+  // The generation of the connection a requested cancel was sent on
+  cancelSentGeneration: number | null;
   reconnectAttempt: number;
   firstFailureAt: number | null;
   awaitingOnline: boolean;
@@ -463,9 +485,9 @@ export const createDownloadProgressService = (
     notify();
   };
 
-  // Submits the download, at most once
+  // Submits the download, at most once, and never once the download is no longer active
   const submitDownload = (download: TrackedDownload): void => {
-    if ((current !== download) || download.submitted) return;
+    if (!isCurrent(download) || download.submitted) return;
     // eslint-disable-next-line no-param-reassign
     download.submitted = true;
     clearTimer('submit');
@@ -490,6 +512,7 @@ export const createDownloadProgressService = (
     clearConnection(download);
     clearTimer('reconnect');
     clearTimer('stall');
+    clearTimer('cancel');
     submitDownload(download);
     if (!isCurrent(download)) return;
     setState({
@@ -497,6 +520,10 @@ export const createDownloadProgressService = (
       stalled: false,
       rate: null,
       etaSeconds: null,
+      // A requested cancel can't be delivered without live progress
+      cancellation: (state.cancellation === DownloadProgressCancellation.REQUESTED)
+        ? DownloadProgressCancellation.UNCONFIRMED
+        : state.cancellation,
     });
   };
 
@@ -565,6 +592,26 @@ export const createDownloadProgressService = (
   const markStalled = (download: TrackedDownload): void => {
     if (!isCurrent(download) || (state.phase !== DownloadProgressPhase.STREAMING)) return;
     setState({ stalled: true });
+  };
+
+  // Sends a requested cancel once the server can act on it: over a connection it has verified,
+  // once the download has reported its status. Sent once on each connection.
+  const sendCancelIfReady = (download: TrackedDownload): void => {
+    const { socket } = download;
+    const ready = isCurrent(download)
+      && (state.cancellation === DownloadProgressCancellation.REQUESTED)
+      && (state.tracking === DownloadProgressTracking.LIVE)
+      && (state.runId !== null)
+      && (download.cancelSentGeneration !== download.connectionGeneration);
+    if (!ready || !socket) return;
+    try {
+      socket.send(buildCancelMessage());
+    } catch (e) {
+      handleConnectionFailure(download, false);
+      return;
+    }
+    // eslint-disable-next-line no-param-reassign
+    download.cancelSentGeneration = download.connectionGeneration;
   };
 
   const applyProgress = (download: TrackedDownload, message: DownloadProgressMessage): void => {
@@ -664,6 +711,7 @@ export const createDownloadProgressService = (
       case DownloadProgressMessageType.PROGRESS:
         markLive(download);
         applyProgress(download, message);
+        sendCancelIfReady(download);
         break;
       default:
         break;
@@ -794,6 +842,11 @@ export const createDownloadProgressService = (
     // The frame loaded an error response, wait for a failure status with more detail
     setTimer('frame', timing.FRAME_FAILURE_GRACE_MS, () => {
       if (!isCurrent(download) || startedPhases.includes(state.phase)) return;
+      // The server responds without a download once canceled while preparing it
+      if (state.cancellation === DownloadProgressCancellation.REQUESTED) {
+        finish(download, DownloadProgressPhase.CANCELED);
+        return;
+      }
       finish(download, DownloadProgressPhase.FAILED, {
         message: inspection.detail
           ? `${START_FAILED_MESSAGE} (${inspection.detail})`
@@ -847,6 +900,7 @@ export const createDownloadProgressService = (
       socket: null,
       ticketSubscription: null,
       connectionGeneration: 0,
+      cancelSentGeneration: null,
       reconnectAttempt: 0,
       firstFailureAt: null,
       awaitingOnline: false,
@@ -888,6 +942,29 @@ export const createDownloadProgressService = (
     return true;
   };
 
+  const cancel = (): boolean => {
+    const download = current;
+    if (!download || !isCurrent(download) || !isCancelable(state)) return false;
+    if (!download.submitted) {
+      // Nothing to cancel with the server, the download is never submitted
+      finish(download, DownloadProgressPhase.CANCELED, {
+        cancellation: DownloadProgressCancellation.REQUESTED,
+      });
+      return true;
+    }
+    // Sent again for a request made after an unconfirmed request
+    download.cancelSentGeneration = null;
+    setState({ cancellation: DownloadProgressCancellation.REQUESTED });
+    setTimer('cancel', timing.CANCEL_TIMEOUT_MS, () => {
+      const unconfirmed = isCurrent(download)
+        && (state.cancellation === DownloadProgressCancellation.REQUESTED);
+      if (!unconfirmed) return;
+      setState({ cancellation: DownloadProgressCancellation.UNCONFIRMED });
+    });
+    sendCancelIfReady(download);
+    return true;
+  };
+
   const handleOnline = (): void => {
     const download = current;
     if (!download || !isCurrent(download)) return;
@@ -923,6 +1000,7 @@ export const createDownloadProgressService = (
     expand,
     minimize,
     dismiss,
+    cancel,
   });
 
   return {
@@ -938,6 +1016,7 @@ export const createDownloadProgressService = (
     expand,
     minimize,
     dismiss,
+    cancel,
     attach,
     dispose,
   };

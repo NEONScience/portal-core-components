@@ -15,6 +15,8 @@ export enum DownloadProgressMessageType {
 export enum DownloadProgressClientMessageType {
   // Authenticates the connection, must be the first message sent
   CONNECT = 'CONNECT',
+  // Requests canceling the download, once the connection is authenticated
+  CANCEL = 'CANCEL',
 }
 
 /**
@@ -24,6 +26,13 @@ export enum DownloadProgressClientMessageType {
 export interface DownloadProgressConnectMessage {
   type: DownloadProgressClientMessageType.CONNECT;
   headers: Record<string, string>;
+}
+
+/**
+ * Message requesting the download API cancel the download the connection receives progress for
+ */
+export interface DownloadProgressCancelMessage {
+  type: DownloadProgressClientMessageType.CANCEL;
 }
 
 /**
@@ -158,6 +167,18 @@ export enum DownloadProgressTracking {
 }
 
 /**
+ * Whether canceling a download was requested
+ */
+export enum DownloadProgressCancellation {
+  NONE = 'NONE',
+  // Canceling was requested, waiting for the download API to stop the download
+  REQUESTED = 'REQUESTED',
+  // Canceling was requested, but the download API didn't confirm the download stopped in time,
+  // or live updates became unavailable. Canceling can be requested again.
+  UNCONFIRMED = 'UNCONFIRMED',
+}
+
+/**
  * Summary of what is being downloaded, captured when the download is started
  */
 export interface DownloadSummary {
@@ -185,6 +206,8 @@ export interface DownloadProgressState {
   tracking: DownloadProgressTracking;
   // Whether the progress dialog is shown, otherwise the download is minimized
   expanded: boolean;
+  // Whether canceling the download was requested, kept once the download finishes
+  cancellation: DownloadProgressCancellation;
   summary: Nullable<DownloadSummary>;
   runId: Nullable<string>;
   sequence: number;
@@ -242,4 +265,6 @@ export interface DownloadProgressActions {
   minimize: () => void;
   // Clears a download that can be dismissed, returns whether it was cleared
   dismiss: () => boolean;
+  // Requests canceling the download, returns whether the request was made
+  cancel: () => boolean;
 }

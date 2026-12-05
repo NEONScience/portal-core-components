@@ -2,6 +2,7 @@ import moment from 'moment';
 
 import { Nullable } from '../types/core';
 import {
+  DownloadProgressCancellation,
   DownloadProgressPhase,
   DownloadProgressState,
   DownloadProgressStatus,
@@ -70,6 +71,18 @@ export const getPhaseForStatus = (status: Nullable<string>): Nullable<DownloadPr
 export const isDismissible = (state: DownloadProgressState): boolean => (
   isTerminalPhase(state.phase)
   || (isActivePhase(state.phase) && (state.tracking === DownloadProgressTracking.UNAVAILABLE))
+);
+
+/**
+ * Whether canceling the download can be requested. A download is canceled through live
+ * updates, so it can't be canceled once they are unavailable, nor once it is finishing up.
+ * @param state The download state
+ */
+export const isCancelable = (state: DownloadProgressState): boolean => (
+  isActivePhase(state.phase)
+  && (state.phase !== DownloadProgressPhase.FINALIZING)
+  && (state.tracking !== DownloadProgressTracking.UNAVAILABLE)
+  && (state.cancellation !== DownloadProgressCancellation.REQUESTED)
 );
 
 /**

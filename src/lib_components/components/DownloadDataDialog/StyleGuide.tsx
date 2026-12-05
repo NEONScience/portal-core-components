@@ -715,7 +715,8 @@ export default function StyleGuide(): React.JSX.Element {
         download steps required for a data product and release, estimates the download size, and
         submits the download. When live download progress is enabled, a download is tracked from
         the moment it is submitted: the progress dialog shows its status and progress, and can
-        be minimized to a tray that persists while the download continues.
+        be minimized to a tray that persists while the download continues. A download can be
+        canceled from the progress dialog until it is finishing up.
       </DocBlock>
       <CodeBlock>
         {`

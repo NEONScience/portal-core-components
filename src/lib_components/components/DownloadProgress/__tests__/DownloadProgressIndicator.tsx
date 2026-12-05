@@ -24,6 +24,7 @@ import {
 } from '../../../service/DownloadProgressService';
 import {
   DownloadProgressActions,
+  DownloadProgressCancellation,
   DownloadProgressPhase,
   DownloadProgressState,
   DownloadProgressTracking,
@@ -63,6 +64,7 @@ const createFakeService = (initialState: Partial<DownloadProgressState>): FakeSe
     expand: jest.fn<DownloadProgressActions['expand']>(),
     minimize: jest.fn<DownloadProgressActions['minimize']>(),
     dismiss: jest.fn<DownloadProgressActions['dismiss']>(() => true),
+    cancel: jest.fn<DownloadProgressActions['cancel']>(() => true),
   };
   const service: IDownloadProgressService = {
     subscribe: (listener: () => void) => {
@@ -173,6 +175,23 @@ describe('DownloadProgressIndicator', () => {
       .toContain('In progress — live updates unavailable');
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss download' }));
     expect(actions.dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  test('shows a download being canceled', () => {
+    const { service, setState } = createFakeService({
+      ...STREAMING,
+      cancellation: DownloadProgressCancellation.REQUESTED,
+    });
+    renderIndicators(service);
+    expect((getTray() as HTMLElement).textContent).toContain('Canceling…');
+    expect(screen.queryByRole('button', { name: 'Dismiss download' })).toBeNull();
+    act(() => setState({
+      phase: DownloadProgressPhase.CANCELED,
+      tracking: DownloadProgressTracking.CLOSED,
+    }));
+    expect((getTray() as HTMLElement).textContent).toContain('Download canceled');
+    expect(screen.getByRole('status').textContent)
+      .toBe('Download canceled: 2D wind speed and direction');
   });
 
   test('is not shown while the download is expanded', () => {

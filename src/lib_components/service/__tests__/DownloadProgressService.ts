@@ -20,6 +20,7 @@ import {
   DownloadProgressServiceDeps,
   DownloadProgressSocket,
   IDownloadProgressService,
+  buildCancelMessage,
   createDownloadProgressService,
   parseTicketResponse,
 } from '../DownloadProgressService';
@@ -27,12 +28,14 @@ import DownloadProgressRegistry, { getTestableItems } from '../DownloadProgressR
 import NeonApi from '../../components/NeonApi/NeonApi';
 import { Nullable } from '../../types/core';
 import {
+  DownloadProgressCancellation,
   DownloadProgressPhase,
   DownloadProgressTicket,
   DownloadProgressTracking,
   DownloadSubmitOptions,
   DownloadSummary,
 } from '../../types/downloadProgress';
+import { isCancelable } from '../../util/downloadProgressUtil';
 
 // The API is frozen, so the ticket request is mocked through the module
 jest.mock('../../components/NeonApi/NeonApi', () => {
@@ -845,5 +848,236 @@ describe('DownloadProgressService', () => {
     unsubscribe();
     context.service.minimize();
     expect(listener).toHaveBeenCalledTimes(callCount);
+  });
+
+  describe('canceling', () => {
+    const CANCEL_MESSAGE = { type: 'CANCEL' };
+    const CONNECT_MESSAGE = { type: 'CONNECT', headers: SESSION_HEADERS };
+
+    // Gets the messages the client sent on the socket
+    const sentMessages = (socket: FakeSocket): unknown[] => (
+      socket.sent.map((data: string): unknown => JSON.parse(data))
+    );
+
+    // Starts a download that reported it is streaming
+    const startStreamingDownload = (context: TestContext): string => {
+      const downloadId = startLiveDownload(context);
+      latestSocket().receive(progress(downloadId, 1, {
+        status: 'STREAMING',
+        totalBytes: 1000,
+        bytesSent: 100,
+        elapsedMs: 1000,
+      }));
+      return downloadId;
+    };
+
+    test('builds the cancel message', () => {
+      expect(JSON.parse(buildCancelMessage())).toEqual(CANCEL_MESSAGE);
+    });
+
+    test('cancels a download that was not submitted without submitting it', () => {
+      const context = setup();
+      const downloadId = startDownload(context);
+      const socket = latestSocket();
+      expect(context.service.cancel()).toBe(true);
+      const state = context.service.getSnapshot();
+      expect(state.phase).toBe(DownloadProgressPhase.CANCELED);
+      expect(state.cancellation).toBe(DownloadProgressCancellation.REQUESTED);
+      expect(state.tracking).toBe(DownloadProgressTracking.CLOSED);
+      expect(socket.closed).toBe(true);
+      expect(socket.sent).toHaveLength(0);
+      expect(DownloadProgressRegistry.isHeld(downloadId)).toBe(false);
+      jest.advanceTimersByTime(DOWNLOAD_PROGRESS_TIMING.SUBMIT_DEADLINE_MS * 2);
+      socket.open();
+      socket.receive({ type: 'READY', downloadId });
+      expect(context.submit).not.toHaveBeenCalled();
+      expect(context.service.dismiss()).toBe(true);
+      expect(getFrames()).toHaveLength(0);
+    });
+
+    test('sends a cancel once, and finishes when the server confirms the download stopped', () => {
+      const context = setup();
+      const downloadId = startStreamingDownload(context);
+      const socket = latestSocket();
+      expect(context.service.cancel()).toBe(true);
+      expect(sentMessages(socket)).toEqual([CONNECT_MESSAGE, CANCEL_MESSAGE]);
+      let state = context.service.getSnapshot();
+      expect(state.cancellation).toBe(DownloadProgressCancellation.REQUESTED);
+      expect(state.phase).toBe(DownloadProgressPhase.STREAMING);
+      // Already requested
+      expect(context.service.cancel()).toBe(false);
+      socket.receive(progress(downloadId, 2, { status: 'STREAMING', bytesSent: 200 }));
+      expect(socket.sent).toHaveLength(2);
+      socket.receive(progress(downloadId, 3, {
+        status: 'CANCELED',
+        bytesSent: 200,
+        message: 'The download was canceled.',
+      }));
+      state = context.service.getSnapshot();
+      expect(state.phase).toBe(DownloadProgressPhase.CANCELED);
+      expect(state.cancellation).toBe(DownloadProgressCancellation.REQUESTED);
+      expect(state.tracking).toBe(DownloadProgressTracking.CLOSED);
+      expect(socket.closed).toBe(true);
+      expect(socket.closeCode).toBe(1000);
+      expect(DownloadProgressRegistry.isHeld(downloadId)).toBe(false);
+      // Nothing is left to time out
+      jest.advanceTimersByTime(DOWNLOAD_PROGRESS_TIMING.CANCEL_TIMEOUT_MS);
+      expect(context.service.getSnapshot().cancellation)
+        .toBe(DownloadProgressCancellation.REQUESTED);
+    });
+
+    test('waits for the download to report its status before sending a cancel', () => {
+      const context = setup();
+      const downloadId = startLiveDownload(context);
+      const socket = latestSocket();
+      expect(context.submit).toHaveBeenCalledTimes(1);
+      expect(context.service.cancel()).toBe(true);
+      expect(context.service.getSnapshot().cancellation)
+        .toBe(DownloadProgressCancellation.REQUESTED);
+      expect(sentMessages(socket)).toEqual([CONNECT_MESSAGE]);
+      socket.receive({ type: 'HEARTBEAT', timestamp: 1 });
+      expect(socket.sent).toHaveLength(1);
+      socket.receive(progress(downloadId, 1, { status: 'PREPARING' }));
+      expect(sentMessages(socket)).toEqual([CONNECT_MESSAGE, CANCEL_MESSAGE]);
+    });
+
+    test('sends the cancel again once a new connection receives progress', () => {
+      const context = setup();
+      const downloadId = startStreamingDownload(context);
+      context.service.cancel();
+      expect(sentMessages(latestSocket())).toEqual([CONNECT_MESSAGE, CANCEL_MESSAGE]);
+      latestSocket().serverClose(1006);
+      expect(context.service.getSnapshot().tracking).toBe(DownloadProgressTracking.RECONNECTING);
+      jest.advanceTimersByTime(DOWNLOAD_PROGRESS_TIMING.RECONNECT_BACKOFF_MS[0]);
+      expect(FakeSocket.instances).toHaveLength(2);
+      const socket = latestSocket();
+      socket.open();
+      socket.receive({ type: 'READY', downloadId });
+      expect(sentMessages(socket)).toEqual([CONNECT_MESSAGE]);
+      socket.receive(progress(downloadId, 2, { status: 'STREAMING', bytesSent: 200 }));
+      expect(sentMessages(socket)).toEqual([CONNECT_MESSAGE, CANCEL_MESSAGE]);
+      socket.receive(progress(downloadId, 3, { status: 'STREAMING', bytesSent: 300 }));
+      expect(socket.sent).toHaveLength(2);
+    });
+
+    test('reconnects and sends the cancel again when sending it fails', () => {
+      const context = setup();
+      const downloadId = startStreamingDownload(context);
+      const failedSocket = latestSocket();
+      failedSocket.failSend = true;
+      expect(context.service.cancel()).toBe(true);
+      expect(failedSocket.closed).toBe(true);
+      expect(context.service.getSnapshot().tracking).toBe(DownloadProgressTracking.RECONNECTING);
+      jest.advanceTimersByTime(DOWNLOAD_PROGRESS_TIMING.RECONNECT_BACKOFF_MS[0]);
+      const socket = latestSocket();
+      expect(socket).not.toBe(failedSocket);
+      socket.open();
+      socket.receive(progress(downloadId, 2, { status: 'STREAMING', bytesSent: 200 }));
+      expect(sentMessages(socket)).toEqual([CONNECT_MESSAGE, CANCEL_MESSAGE]);
+    });
+
+    test('a cancel the server does not confirm in time can be requested again', () => {
+      const context = setup();
+      startStreamingDownload(context);
+      const socket = latestSocket();
+      context.service.cancel();
+      jest.advanceTimersByTime(DOWNLOAD_PROGRESS_TIMING.CANCEL_TIMEOUT_MS - 1);
+      expect(context.service.getSnapshot().cancellation)
+        .toBe(DownloadProgressCancellation.REQUESTED);
+      jest.advanceTimersByTime(1);
+      let state = context.service.getSnapshot();
+      expect(state.cancellation).toBe(DownloadProgressCancellation.UNCONFIRMED);
+      expect(state.phase).toBe(DownloadProgressPhase.STREAMING);
+      expect(isCancelable(state)).toBe(true);
+      expect(context.service.cancel()).toBe(true);
+      state = context.service.getSnapshot();
+      expect(state.cancellation).toBe(DownloadProgressCancellation.REQUESTED);
+      expect(sentMessages(socket)).toEqual([CONNECT_MESSAGE, CANCEL_MESSAGE, CANCEL_MESSAGE]);
+    });
+
+    test('a cancel is unconfirmed when live updates become unavailable', () => {
+      const context = setup();
+      startStreamingDownload(context);
+      context.service.cancel();
+      latestSocket().serverClose(4401);
+      let state = context.service.getSnapshot();
+      expect(state.tracking).toBe(DownloadProgressTracking.UNAVAILABLE);
+      expect(state.cancellation).toBe(DownloadProgressCancellation.UNCONFIRMED);
+      expect(state.phase).toBe(DownloadProgressPhase.STREAMING);
+      // Can't be canceled without live updates
+      expect(context.service.cancel()).toBe(false);
+      jest.advanceTimersByTime(DOWNLOAD_PROGRESS_TIMING.CANCEL_TIMEOUT_MS);
+      state = context.service.getSnapshot();
+      expect(state.cancellation).toBe(DownloadProgressCancellation.UNCONFIRMED);
+      expect(context.requestTicket).toHaveBeenCalledTimes(1);
+    });
+
+    test('finishes as canceled when the frame loads a response once canceled while preparing', () => {
+      const inspectFrame = jest.fn<(frame: HTMLIFrameElement) => DownloadFrameInspection>(
+        () => ({ blank: false, detail: null }),
+      );
+      const context = setup({ inspectFrame });
+      const downloadId = startLiveDownload(context);
+      latestSocket().receive(progress(downloadId, 1, { status: 'PREPARING' }));
+      context.service.cancel();
+      // The server responds without a download once canceled while preparing it
+      getFrames()[0].dispatchEvent(new Event('load'));
+      jest.advanceTimersByTime(DOWNLOAD_PROGRESS_TIMING.FRAME_FAILURE_GRACE_MS);
+      const state = context.service.getSnapshot();
+      expect(state.phase).toBe(DownloadProgressPhase.CANCELED);
+      expect(state.cancellation).toBe(DownloadProgressCancellation.REQUESTED);
+      expect(state.message).toBeNull();
+      expect(latestSocket().closed).toBe(true);
+    });
+
+    test('refuses to cancel a download that is finishing up', () => {
+      const context = setup();
+      const downloadId = startLiveDownload(context);
+      latestSocket().receive(progress(downloadId, 1, { status: 'FINALIZING' }));
+      expect(context.service.cancel()).toBe(false);
+      expect(context.service.getSnapshot().cancellation).toBe(DownloadProgressCancellation.NONE);
+      expect(sentMessages(latestSocket())).toEqual([CONNECT_MESSAGE]);
+    });
+
+    test('refuses to cancel a download without live updates', () => {
+      const requestTicket = jest.fn<TicketRequest>(() => throwError(() => ({ status: 404 })));
+      const context = setup({ requestTicket });
+      startDownload(context);
+      expect(context.service.getSnapshot().tracking).toBe(DownloadProgressTracking.UNAVAILABLE);
+      expect(context.service.cancel()).toBe(false);
+      expect(context.service.getSnapshot().cancellation).toBe(DownloadProgressCancellation.NONE);
+    });
+
+    test('refuses to cancel a download that finished, or when there is no download', () => {
+      const context = setup();
+      expect(context.service.cancel()).toBe(false);
+      const downloadId = startLiveDownload(context);
+      latestSocket().receive(progress(downloadId, 1, { status: 'COMPLETED' }));
+      expect(context.service.cancel()).toBe(false);
+      const state = context.service.getSnapshot();
+      expect(state.phase).toBe(DownloadProgressPhase.COMPLETED);
+      expect(state.cancellation).toBe(DownloadProgressCancellation.NONE);
+    });
+
+    test('keeps the cancel requested when the download completes first', () => {
+      const context = setup();
+      const downloadId = startStreamingDownload(context);
+      context.service.cancel();
+      latestSocket().receive(progress(downloadId, 2, { status: 'COMPLETED' }));
+      const state = context.service.getSnapshot();
+      expect(state.phase).toBe(DownloadProgressPhase.COMPLETED);
+      expect(state.cancellation).toBe(DownloadProgressCancellation.REQUESTED);
+    });
+
+    test('is exposed through the actions', () => {
+      const context = setup();
+      startDownload(context);
+      expect(context.service.actions.cancel()).toBe(true);
+      expect(context.service.getSnapshot().phase).toBe(DownloadProgressPhase.CANCELED);
+      expect(context.service.dismiss()).toBe(true);
+      // The next download starts without a cancel
+      startDownload(context);
+      expect(context.service.getSnapshot().cancellation).toBe(DownloadProgressCancellation.NONE);
+    });
   });
 });

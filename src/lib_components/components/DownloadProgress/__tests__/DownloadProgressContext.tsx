@@ -45,6 +45,7 @@ const createFakeService = (): FakeService => {
     expand: jest.fn<DownloadProgressActions['expand']>(),
     minimize: jest.fn<DownloadProgressActions['minimize']>(),
     dismiss: jest.fn<DownloadProgressActions['dismiss']>(() => true),
+    cancel: jest.fn<DownloadProgressActions['cancel']>(() => true),
   };
   const service: IDownloadProgressService = {
     subscribe: (listener: () => void) => {

@@ -19,6 +19,7 @@ import MockTheme from '../../../../__mocks__/MockTheme';
 import { DownloadProgressDialogView } from '../DownloadProgressDialog';
 import { createInitialDownloadProgressState } from '../../../service/DownloadProgressService';
 import {
+  DownloadProgressCancellation,
   DownloadProgressPhase,
   DownloadProgressState,
   DownloadProgressTracking,
@@ -92,20 +93,27 @@ const COMPLETED_STATE = buildState({
 interface RenderedDialog {
   onMinimize: jest.Mock<() => void>;
   onDismiss: jest.Mock<() => void>;
+  onCancel: jest.Mock<() => void>;
 }
 
 // Renders the dialog, letting the focus ripple of an initially focused button settle
 const renderDialog = async (state: DownloadProgressState): Promise<RenderedDialog> => {
   const onMinimize = jest.fn<() => void>();
   const onDismiss = jest.fn<() => void>();
+  const onCancel = jest.fn<() => void>();
   await act(async () => {
     render(
       <MockTheme>
-        <DownloadProgressDialogView state={state} onMinimize={onMinimize} onDismiss={onDismiss} />
+        <DownloadProgressDialogView
+          state={state}
+          onMinimize={onMinimize}
+          onDismiss={onDismiss}
+          onCancel={onCancel}
+        />
       </MockTheme>,
     );
   });
-  return { onMinimize, onDismiss };
+  return { onMinimize, onDismiss, onCancel };
 };
 
 // Gets the card presenting the text, as rendered by the Card components
@@ -342,5 +350,137 @@ describe('DownloadProgressDialog', () => {
   test('renders nothing while minimized', async () => {
     await renderDialog({ ...STREAMING_STATE, expanded: false });
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  describe('canceling', () => {
+    const getActions = (): HTMLElement => (
+      screen.getByRole('dialog').querySelector('.MuiDialogActions-root') as HTMLElement
+    );
+
+    test('confirms before canceling an active download', async () => {
+      const { onCancel, onMinimize } = await renderDialog(STREAMING_STATE);
+      const actions = getActions();
+      fireEvent.click(within(actions).getByRole('button', { name: 'Cancel download' }));
+      expect(onCancel).not.toHaveBeenCalled();
+      expect(within(actions).getByText('Cancel this download?')).toBeTruthy();
+      const keepButton = within(actions).getByRole('button', { name: 'Keep downloading' });
+      expect(document.activeElement).toBe(keepButton);
+      expect(within(actions).queryByRole('button', { name: 'Continue in background' }))
+        .toBeNull();
+      // Keeps downloading, returning to the cancel button
+      fireEvent.click(keepButton);
+      expect(within(actions).queryByText('Cancel this download?')).toBeNull();
+      const cancelButton = within(actions).getByRole('button', { name: 'Cancel download' });
+      expect(document.activeElement).toBe(cancelButton);
+      expect(within(actions).getByRole('button', { name: 'Continue in background' }))
+        .toBeTruthy();
+      fireEvent.click(cancelButton);
+      const confirmButton = within(actions).getByRole('button', { name: 'Cancel download' });
+      expect(confirmButton.getAttribute('aria-describedby'))
+        .toBe(within(actions).getByText('Cancel this download?').id);
+      fireEvent.click(confirmButton);
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(onMinimize).not.toHaveBeenCalled();
+      expect(within(actions).queryByText('Cancel this download?')).toBeNull();
+    });
+
+    test('presents a download being canceled', async () => {
+      await renderDialog({
+        ...STREAMING_STATE,
+        cancellation: DownloadProgressCancellation.REQUESTED,
+      });
+      expect(screen.getByRole('heading', { name: 'Canceling your download' })).toBeTruthy();
+      expect(screen.getByText('Stopping your download…')).toBeTruthy();
+      expect(screen.getByRole('status').textContent).toBe('Canceling your download');
+      const actions = getActions();
+      const cancelingButton = within(actions).getByRole('button', { name: 'Canceling…' });
+      expect(cancelingButton.hasAttribute('disabled')).toBe(true);
+      expect(within(actions).queryByRole('button', { name: 'Cancel download' })).toBeNull();
+      expect(within(actions).getByRole('button', { name: 'Continue in background' }))
+        .toBeTruthy();
+    });
+
+    test('offers canceling again when canceling isn\'t confirmed', async () => {
+      await renderDialog({
+        ...STREAMING_STATE,
+        stalled: true,
+        cancellation: DownloadProgressCancellation.UNCONFIRMED,
+      });
+      expect(screen.getByRole('heading', { name: 'Downloading your data' })).toBeTruthy();
+      // Called out rather than the stall
+      const warningCard = getCard('We couldn\'t cancel your download');
+      expect(within(warningCard).getByTestId('WarningIcon')).toBeTruthy();
+      expect(within(warningCard)
+        .getByText('Try again, or cancel it from your browser\'s downloads.')).toBeTruthy();
+      expect(screen.queryByText('Waiting for data from the server…')).toBeNull();
+      expect(within(getActions()).getByRole('button', { name: 'Cancel download' })).toBeTruthy();
+    });
+
+    test('points to the browser when canceling isn\'t possible without live updates', async () => {
+      await renderDialog(buildState({
+        phase: DownloadProgressPhase.STREAMING,
+        tracking: DownloadProgressTracking.UNAVAILABLE,
+        cancellation: DownloadProgressCancellation.UNCONFIRMED,
+      }));
+      const warningCard = getCard('We couldn\'t cancel your download');
+      expect(within(warningCard).getByText(
+        'Live updates are unavailable. Cancel it from your browser\'s downloads.',
+      )).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Cancel download' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Dismiss' })).toBeTruthy();
+    });
+
+    test.each([
+      [
+        'is finishing up',
+        { ...STREAMING_STATE, phase: DownloadProgressPhase.FINALIZING, percent: 99 },
+      ],
+      [
+        'has no live updates',
+        buildState({
+          phase: DownloadProgressPhase.STARTED,
+          tracking: DownloadProgressTracking.UNAVAILABLE,
+        }),
+      ],
+      ['has completed', COMPLETED_STATE],
+    ])('does not offer canceling a download that %s', async (
+      label: string,
+      state: DownloadProgressState,
+    ) => {
+      await renderDialog(state);
+      expect(screen.queryByRole('button', { name: 'Cancel download' })).toBeNull();
+    });
+
+    test('presents a download that was canceled', async () => {
+      await renderDialog(buildState({
+        phase: DownloadProgressPhase.CANCELED,
+        tracking: DownloadProgressTracking.CLOSED,
+        cancellation: DownloadProgressCancellation.REQUESTED,
+        message: 'The download was canceled.',
+        totalBytes: 1_000_000,
+        bytesSent: 250_000,
+        percent: 25,
+      }));
+      expect(screen.getByRole('heading', { name: 'Download canceled' })).toBeTruthy();
+      expect(screen.getByText('You canceled your download.')).toBeTruthy();
+      const infoCard = getCard('Your browser may list this download as failed');
+      expect(within(infoCard).getByTestId('InfoIcon')).toBeTruthy();
+      expect(within(infoCard).getByText('This is expected for a canceled download. Download your '
+        + 'data again whenever you\'re ready.')).toBeTruthy();
+      expect(screen.queryByText(
+        'Your download may have been canceled in your browser, or the connection was lost.',
+      )).toBeNull();
+      expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+    });
+
+    test('presents a download that finished before it could be canceled', async () => {
+      await renderDialog({
+        ...COMPLETED_STATE,
+        cancellation: DownloadProgressCancellation.REQUESTED,
+      });
+      expect(screen.getByRole('heading', { name: 'Download complete' })).toBeTruthy();
+      const infoCard = getCard('Your download finished before it could be canceled');
+      expect(within(infoCard).getByTestId('InfoIcon')).toBeTruthy();
+    });
   });
 });

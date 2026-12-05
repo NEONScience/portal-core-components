@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme } from '@mui/material/styles';
@@ -23,6 +23,7 @@ import MinimizeIcon from '@mui/icons-material/Remove';
 
 import DownloadProgressStatusIcon from './DownloadProgressStatusIcon';
 import ErrorCard from '../Card/ErrorCard';
+import InfoCard from '../Card/InfoCard';
 import ReleaseChip from '../Chip/ReleaseChip';
 import SiteChip from '../SiteChip/SiteChip';
 import WarningCard from '../Card/WarningCard';
@@ -44,6 +45,7 @@ import {
 } from './downloadProgressText';
 import { Nullable } from '../../types/core';
 import {
+  DownloadProgressCancellation,
   DownloadProgressPhase,
   DownloadProgressState,
   DownloadProgressTracking,
@@ -52,6 +54,7 @@ import {
 import {
   formatRate,
   isActivePhase,
+  isCancelable,
   isDismissible,
   isTerminalPhase,
 } from '../../util/downloadProgressUtil';
@@ -246,6 +249,11 @@ const useStyles = makeStyles()((theme: NeonTheme) => ({
     backgroundColor: theme.colors.RED[50],
     borderColor: theme.colors.RED[300],
   },
+  infoCallout: {
+    margin: 0,
+    backgroundColor: theme.colors.LIGHT_BLUE[50],
+    borderColor: theme.colors.LIGHT_BLUE[300],
+  },
   // Keeps the card icon at the top of content that expands
   warningCalloutIconTop: {
     alignSelf: 'flex-start',
@@ -336,6 +344,21 @@ const useStyles = makeStyles()((theme: NeonTheme) => ({
     padding: theme.spacing(1.5, 3),
     gap: theme.spacing(1),
     backgroundColor: theme.palette.grey[50],
+  },
+  // Places canceling the download apart from the other actions
+  cancelAction: {
+    marginRight: 'auto',
+  },
+  cancelPrompt: {
+    marginRight: 'auto',
+    fontWeight: 600,
+  },
+  cancelConfirmButton: {
+    color: '#fff',
+    backgroundColor: COLORS.RED[700],
+    '&:hover, &:active': {
+      backgroundColor: COLORS.RED[800],
+    },
   },
   visuallyHidden: {
     position: 'absolute',
@@ -479,6 +502,7 @@ export interface DownloadProgressDialogViewProps {
   state: DownloadProgressState;
   onMinimize: () => void;
   onDismiss: () => void;
+  onCancel: () => void;
 }
 
 /**
@@ -487,7 +511,12 @@ export interface DownloadProgressDialogViewProps {
 export const DownloadProgressDialogView: React.FC<DownloadProgressDialogViewProps> = (
   props: DownloadProgressDialogViewProps,
 ): React.JSX.Element => {
-  const { state, onMinimize, onDismiss }: DownloadProgressDialogViewProps = props;
+  const {
+    state,
+    onMinimize,
+    onDismiss,
+    onCancel,
+  }: DownloadProgressDialogViewProps = props;
   const theme = useTheme();
   const belowSm = useMediaQuery(theme.breakpoints.only('xs'));
   const { classes, cx } = useStyles();
@@ -495,13 +524,21 @@ export const DownloadProgressDialogView: React.FC<DownloadProgressDialogViewProp
   const titleId = useId();
   const descriptionId = useId();
   const failedFilesId = useId();
+  const cancelPromptId = useId();
   const [dismissing, setDismissing] = useState<boolean>(false);
   const [showFailedFiles, setShowFailedFiles] = useState<boolean>(false);
+  const [confirmingCancel, setConfirmingCancel] = useState<boolean>(false);
+  // Whether to return focus to the cancel button once it is shown again
+  const focusCancelButton = useRef<boolean>(false);
 
   const { phase, tracking, summary } = state;
   const active = isActivePhase(phase);
   const terminal = isTerminalPhase(phase);
   const dismissible = isDismissible(state);
+  const cancelable = isCancelable(state);
+  const canceling = active && (state.cancellation === DownloadProgressCancellation.REQUESTED);
+  // The confirmation is only kept while the download can still be canceled
+  const showCancelConfirmation = confirmingCancel && cancelable;
   const unavailable = active && (tracking === DownloadProgressTracking.UNAVAILABLE);
   const streaming = (phase === DownloadProgressPhase.STREAMING)
     || (phase === DownloadProgressPhase.FINALIZING);
@@ -524,6 +561,20 @@ export const DownloadProgressDialogView: React.FC<DownloadProgressDialogViewProp
   const handleDialogClose: DialogProps['onClose'] = (event, reason): void => {
     if (reason === 'backdropClick') return;
     handleClose();
+  };
+  const handleKeepDownloading = (): void => {
+    focusCancelButton.current = true;
+    setConfirmingCancel(false);
+  };
+  const handleConfirmCancel = (): void => {
+    setConfirmingCancel(false);
+    onCancel();
+  };
+  // Returns focus to the cancel button when the confirmation is put away
+  const cancelButtonRef = (element: Nullable<HTMLButtonElement>): void => {
+    if (!element || !focusCancelButton.current) return;
+    focusCancelButton.current = false;
+    element.focus();
   };
 
   const renderProgressBar = (): React.JSX.Element => {
@@ -642,21 +693,39 @@ export const DownloadProgressDialogView: React.FC<DownloadProgressDialogViewProp
     const notice = getStatusNotice(state);
     if (!notice) return null;
     const message: string | undefined = notice.message || undefined;
-    return (
-      <div data-selenium="download-progress-dialog.status-notice">
-        {(notice.type === DownloadStatusNoticeType.ERROR) ? (
+    let card: React.JSX.Element;
+    switch (notice.type) {
+      case DownloadStatusNoticeType.ERROR:
+        card = (
           <ErrorCard
             title={notice.title}
             message={message}
             classes={{ callout: classes.errorCallout }}
           />
-        ) : (
+        );
+        break;
+      case DownloadStatusNoticeType.INFO:
+        card = (
+          <InfoCard
+            title={notice.title}
+            message={message}
+            classes={{ callout: classes.infoCallout }}
+          />
+        );
+        break;
+      default:
+        card = (
           <WarningCard
             title={notice.title}
             message={message}
             classes={{ callout: classes.warningCallout }}
           />
-        )}
+        );
+        break;
+    }
+    return (
+      <div data-selenium="download-progress-dialog.status-notice">
+        {card}
       </div>
     );
   };
@@ -737,6 +806,39 @@ export const DownloadProgressDialogView: React.FC<DownloadProgressDialogViewProp
     );
   };
 
+  const renderCancelAction = (): React.JSX.Element | null => {
+    if (canceling) {
+      return (
+        <Button
+          key="canceling"
+          variant="text"
+          color="primary"
+          disabled
+          startIcon={<CircularProgress size={14} color="inherit" />}
+          className={classes.cancelAction}
+          data-selenium="download-progress-dialog.canceling-button"
+        >
+          Canceling…
+        </Button>
+      );
+    }
+    if (!cancelable) return null;
+    return (
+      <Button
+        key="cancel"
+        ref={cancelButtonRef}
+        variant="text"
+        color="primary"
+        onClick={() => setConfirmingCancel(true)}
+        className={classes.cancelAction}
+        data-selenium="download-progress-dialog.cancel-button"
+        data-gtm="download-progress-dialog.cancel-button"
+      >
+        Cancel download
+      </Button>
+    );
+  };
+
   const renderActions = (): React.JSX.Element => {
     if (terminal) {
       return (
@@ -753,8 +855,46 @@ export const DownloadProgressDialogView: React.FC<DownloadProgressDialogViewProp
         </Button>
       );
     }
+    if (showCancelConfirmation) {
+      return (
+        <>
+          <Typography
+            key="cancel-prompt"
+            id={cancelPromptId}
+            variant="body2"
+            className={classes.cancelPrompt}
+          >
+            Cancel this download?
+          </Typography>
+          <Button
+            key="cancel-keep"
+            variant="text"
+            color="primary"
+            onClick={handleKeepDownloading}
+            autoFocus
+            data-selenium="download-progress-dialog.cancel-keep-button"
+            data-gtm="download-progress-dialog.cancel-keep-button"
+          >
+            Keep downloading
+          </Button>
+          <Button
+            key="cancel-confirm"
+            variant="contained"
+            color="error"
+            onClick={handleConfirmCancel}
+            className={classes.cancelConfirmButton}
+            aria-describedby={cancelPromptId}
+            data-selenium="download-progress-dialog.cancel-confirm-button"
+            data-gtm="download-progress-dialog.cancel-confirm-button"
+          >
+            Cancel download
+          </Button>
+        </>
+      );
+    }
     return (
       <>
+        {renderCancelAction()}
         {!dismissible ? null : (
           <Button
             key="dismiss"
@@ -851,6 +991,7 @@ const DownloadProgressDialog: React.FC = (): React.JSX.Element | null => {
       state={state}
       onMinimize={actions.minimize}
       onDismiss={actions.dismiss}
+      onCancel={actions.cancel}
     />
   );
 };

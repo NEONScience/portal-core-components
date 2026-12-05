@@ -1,5 +1,6 @@
 import { Nullable } from '../../types/core';
 import {
+  DownloadProgressCancellation,
   DownloadProgressPhase,
   DownloadProgressState,
   DownloadProgressTracking,
@@ -18,6 +19,7 @@ export const DEFAULT_FAILURE_MESSAGE = 'Something went wrong with your download.
 export enum DownloadStatusNoticeType {
   ERROR = 'ERROR',
   WARNING = 'WARNING',
+  INFO = 'INFO',
 }
 
 /**
@@ -57,12 +59,17 @@ const isTrackingUnavailable = (state: DownloadProgressState): boolean => (
   isActivePhase(state.phase) && (state.tracking === DownloadProgressTracking.UNAVAILABLE)
 );
 
+const isCancelRequested = (state: DownloadProgressState): boolean => (
+  isActivePhase(state.phase) && (state.cancellation === DownloadProgressCancellation.REQUESTED)
+);
+
 /**
  * Gets the title for the download
  * @param state The download state
  */
 export const getTitle = (state: DownloadProgressState): string => {
   if (isTrackingUnavailable(state)) return 'Download in progress';
+  if (isCancelRequested(state)) return 'Canceling your download';
   switch (state.phase) {
     case DownloadProgressPhase.CONNECTING:
       return 'Starting your download';
@@ -91,6 +98,7 @@ export const getTitle = (state: DownloadProgressState): string => {
  */
 export const getDescription = (state: DownloadProgressState): string => {
   if (isTrackingUnavailable(state)) return UNAVAILABLE_DESCRIPTION;
+  if (isCancelRequested(state)) return 'Stopping your download…';
   const zipFileName = getZipFileDisplayName(state.zipFileName) || 'your download';
   switch (state.phase) {
     case DownloadProgressPhase.CONNECTING:
@@ -108,7 +116,9 @@ export const getDescription = (state: DownloadProgressState): string => {
     case DownloadProgressPhase.FAILED:
       return 'Your download couldn\'t be completed.';
     case DownloadProgressPhase.CANCELED:
-      return 'Your download stopped before it finished.';
+      return (state.cancellation === DownloadProgressCancellation.NONE)
+        ? 'Your download stopped before it finished.'
+        : 'You canceled your download.';
     default:
       return '';
   }
@@ -128,6 +138,7 @@ export const getFailureMessage = (state: DownloadProgressState): string => (
  * @return The notice, null when there is nothing to call attention to
  */
 export const getStatusNotice = (state: DownloadProgressState): Nullable<DownloadStatusNotice> => {
+  const cancelRequested = (state.cancellation !== DownloadProgressCancellation.NONE);
   switch (state.phase) {
     case DownloadProgressPhase.FAILED:
       return {
@@ -136,17 +147,44 @@ export const getStatusNotice = (state: DownloadProgressState): Nullable<Download
         message: null,
       };
     case DownloadProgressPhase.CANCELED:
+      if (cancelRequested) {
+        // The server stops sending a canceled download, which browsers report as failed
+        return {
+          type: DownloadStatusNoticeType.INFO,
+          title: 'Your browser may list this download as failed',
+          message: 'This is expected for a canceled download. Download your data again '
+            + 'whenever you\'re ready.',
+        };
+      }
       return {
         type: DownloadStatusNoticeType.WARNING,
         title: 'Your download may have been canceled in your browser, or the connection '
           + 'was lost.',
         message: 'Please try downloading your data again.',
       };
+    case DownloadProgressPhase.COMPLETED:
+      if (cancelRequested) {
+        return {
+          type: DownloadStatusNoticeType.INFO,
+          title: 'Your download finished before it could be canceled',
+          message: null,
+        };
+      }
+      break;
     default:
       break;
   }
   if (!isActivePhase(state.phase)) return null;
+  const cancelUnconfirmed = (state.cancellation === DownloadProgressCancellation.UNCONFIRMED);
   if (state.tracking === DownloadProgressTracking.UNAVAILABLE) {
+    if (cancelUnconfirmed) {
+      // The download can't be canceled here without live updates
+      return {
+        type: DownloadStatusNoticeType.WARNING,
+        title: 'We couldn\'t cancel your download',
+        message: 'Live updates are unavailable. Cancel it from your browser\'s downloads.',
+      };
+    }
     return {
       type: DownloadStatusNoticeType.WARNING,
       title: 'Live updates are unavailable',
@@ -159,6 +197,13 @@ export const getStatusNotice = (state: DownloadProgressState): Nullable<Download
       type: DownloadStatusNoticeType.WARNING,
       title: 'Reconnecting for live updates…',
       message: 'Your download continues while live updates reconnect.',
+    };
+  }
+  if (cancelUnconfirmed) {
+    return {
+      type: DownloadStatusNoticeType.WARNING,
+      title: 'We couldn\'t cancel your download',
+      message: 'Try again, or cancel it from your browser\'s downloads.',
     };
   }
   if (state.stalled) {
@@ -178,6 +223,7 @@ export const getStatusNotice = (state: DownloadProgressState): Nullable<Download
  */
 export const getShortStatus = (state: DownloadProgressState): string => {
   if (isTrackingUnavailable(state)) return 'In progress — live updates unavailable';
+  if (isCancelRequested(state)) return 'Canceling…';
   const percent = (state.percent !== null) ? `${state.percent}%` : null;
   switch (state.phase) {
     case DownloadProgressPhase.CONNECTING:
@@ -219,8 +265,12 @@ export const getShortStatus = (state: DownloadProgressState): string => {
  */
 export const getAnnouncement = (state: DownloadProgressState): string => {
   const title = getTitle(state);
-  if ((state.phase === DownloadProgressPhase.STREAMING) && (typeof state.percent === 'number')) {
-    const milestone = Math.floor(state.percent / 25) * 25;
+  // Progress isn't announced once canceling the download was requested
+  const announceProgress = (state.phase === DownloadProgressPhase.STREAMING)
+    && (typeof state.percent === 'number')
+    && !isCancelRequested(state);
+  if (announceProgress) {
+    const milestone = Math.floor((state.percent as number) / 25) * 25;
     return (milestone > 0) ? `${title}, ${milestone} percent complete` : title;
   }
   if (state.phase === DownloadProgressPhase.FAILED) {

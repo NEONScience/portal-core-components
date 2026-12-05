@@ -6,7 +6,9 @@ import {
 } from '@jest/globals';
 
 import {
+  DownloadProgressCancellation,
   DownloadProgressPhase,
+  DownloadProgressState,
   DownloadProgressTracking,
 } from '../../types/downloadProgress';
 import {
@@ -20,6 +22,7 @@ import {
   generateDownloadId,
   getPhaseForStatus,
   isActivePhase,
+  isCancelable,
   isDismissible,
   isTerminalPhase,
 } from '../downloadProgressUtil';
@@ -104,6 +107,26 @@ describe('Utils - downloadProgressUtil', () => {
         phase: DownloadProgressPhase.STARTED,
         tracking: DownloadProgressTracking.UNAVAILABLE,
       })).toBe(true);
+    });
+    test('isCancelable()', () => {
+      const state: DownloadProgressState = {
+        ...createInitialDownloadProgressState(),
+        phase: DownloadProgressPhase.STREAMING,
+        tracking: DownloadProgressTracking.LIVE,
+      };
+      expect(isCancelable(state)).toBe(true);
+      expect(isCancelable({ ...state, phase: DownloadProgressPhase.CONNECTING })).toBe(true);
+      expect(isCancelable({ ...state, tracking: DownloadProgressTracking.RECONNECTING }))
+        .toBe(true);
+      expect(isCancelable({ ...state, cancellation: DownloadProgressCancellation.UNCONFIRMED }))
+        .toBe(true);
+      expect(isCancelable({ ...state, cancellation: DownloadProgressCancellation.REQUESTED }))
+        .toBe(false);
+      expect(isCancelable({ ...state, phase: DownloadProgressPhase.FINALIZING })).toBe(false);
+      expect(isCancelable({ ...state, phase: DownloadProgressPhase.CANCELED })).toBe(false);
+      expect(isCancelable({ ...state, phase: DownloadProgressPhase.IDLE })).toBe(false);
+      expect(isCancelable({ ...state, tracking: DownloadProgressTracking.UNAVAILABLE }))
+        .toBe(false);
     });
   });
 
